@@ -6,6 +6,11 @@ on:
       - 'v*'
   workflow_dispatch:
 
+# Read-only: publishing uses the CARGO_REGISTRY_TOKEN secret,
+# the GITHUB_TOKEN only needs to check out the source.
+permissions:
+  contents: read
+
 jobs:
   publish:
     name: Publish to crates.io
