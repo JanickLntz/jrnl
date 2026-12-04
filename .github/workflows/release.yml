@@ -31,7 +31,7 @@ jobs:
 
     steps:
       - name: 1. Download source code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: 2. Install Rust
         uses: dtolnay/rust-toolchain@stable
