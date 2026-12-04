@@ -50,7 +50,7 @@ jobs:
         run: mv target/release/${{ matrix.bin }} ${{ matrix.asset_name }}
 
       - name: 7. Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.asset_name }}
           path: ${{ matrix.asset_name }}
