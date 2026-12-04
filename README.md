@@ -79,7 +79,8 @@ Run `jrnl` without arguments to open the interactive interface:
 | `a` | Add a new entry |
 | `e` | Edit selected entry |
 | `d` | Delete selected entry |
-| `s` or `/` | Search |
+| `s` or `/` | Search (live, results update while typing) |
+| `Esc` | Cancel input / leave search results |
 | `q` or `Ctrl+c` | Quit |
 
 ## Storage
@@ -115,6 +116,7 @@ Finished the Rust refactor. Everything compiles.
 ```
 
 This means your journal is fully portable — open it in any text editor, back it up with git, or process it with your own scripts.
+Markdown inside the body (lists, headings, even `---` horizontal rules) is safe to use and round-trips correctly.
 
 ## License
 
