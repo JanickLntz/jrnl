@@ -1,10 +1,30 @@
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, LocalResult, NaiveDate, NaiveDateTime, TimeZone};
 use serde::Deserialize;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
     pub date: DateTime<Local>,
     pub body: String,
+}
+
+/// Map a naive datetime onto the local timezone without panicking on DST edge cases:
+/// - ambiguous times (clocks turned back): pick the earlier variant
+/// - nonexistent times (clocks jumped forward): interpret as UTC and convert,
+///   which keeps the calendar date intact
+pub(crate) fn resolve_local(naive: NaiveDateTime) -> DateTime<Local> {
+    match naive.and_local_timezone(Local) {
+        LocalResult::Single(dt) => dt,
+        LocalResult::Ambiguous(dt, _) => dt,
+        LocalResult::None => Local.from_utc_datetime(&naive),
+    }
+}
+
+/// Midnight of `date` as a local datetime (used for day-file paths).
+pub(crate) fn midnight_local(date: NaiveDate) -> DateTime<Local> {
+    let midnight = date
+        .and_hms_opt(0, 0, 0)
+        .expect("00:00:00 is always a valid time");
+    resolve_local(midnight)
 }
 
 impl Entry {
@@ -56,10 +76,7 @@ impl Entry {
 
         let naive = chrono::NaiveDateTime::parse_from_str(&fm.date, "%Y-%m-%dT%H:%M:%S")
             .map_err(|e| format!("Date parse error: {e}"))?;
-        let date = naive
-            .and_local_timezone(Local)
-            .single()
-            .ok_or_else(|| "Ambiguous local time".to_string())?;
+        let date = resolve_local(naive);
 
         Ok(Entry { date, body })
     }
@@ -140,6 +157,17 @@ mod tests {
         };
         let md = entry.to_markdown();
         let parsed = Entry::from_markdown(&md).unwrap();
+        assert_eq!(parsed.body, entry.body);
+    }
+
+    #[test]
+    fn test_roundtrip_body_with_horizontal_rule() {
+        // A markdown `---` rule inside a body must survive the roundtrip.
+        let entry = Entry {
+            date: fixed_date(),
+            body: "before\n---\nafter".into(),
+        };
+        let parsed = Entry::from_markdown(&entry.to_markdown()).unwrap();
         assert_eq!(parsed.body, entry.body);
     }
 

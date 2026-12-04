@@ -2,7 +2,7 @@ use chrono::{Local, NaiveDate};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     layout::{Constraint, Layout, Rect},
-    style::{Color, Style, Stylize},
+    style::{Color, Modifier, Style, Stylize},
     text::{Line, Span, Text},
     widgets::{Block, Clear, List, ListItem, Paragraph, Wrap},
     DefaultTerminal, Frame,
@@ -13,13 +13,36 @@ use std::time::Duration;
 use crate::entry::Entry;
 use crate::store;
 
-/// Approximate number of visible rows used for auto-scrolling in each panel.
-/// These are conservative estimates; the actual height depends on terminal size
-/// and border decoration. Derived from the default 24-row terminal minus UI chrome.
-const DATE_VISIBLE_ROWS: usize = 15;
-const ENTRY_VISIBLE_ROWS: usize = 12;
-
 // ── App State ──────────────────────────────────────────────────────────────
+
+enum Mode {
+    Normal,
+    Searching,
+    Adding,
+    Editing(usize),
+    ConfirmDelete(usize),
+}
+
+/// Which handler should receive the next key event. Copying this tiny value
+/// lets us dispatch without borrowing `mode` (handlers need `&mut app`).
+#[derive(Clone, Copy)]
+enum ModeKind {
+    Normal,
+    Searching,
+    Input,
+    ConfirmDelete,
+}
+
+impl Mode {
+    fn kind(&self) -> ModeKind {
+        match self {
+            Mode::Normal => ModeKind::Normal,
+            Mode::Searching => ModeKind::Searching,
+            Mode::Adding | Mode::Editing(_) => ModeKind::Input,
+            Mode::ConfirmDelete(_) => ModeKind::ConfirmDelete,
+        }
+    }
+}
 
 pub struct App {
     dates: Vec<NaiveDate>,
@@ -31,40 +54,39 @@ pub struct App {
     active_panel: usize,
     mode: Mode,
     input_buffer: String,
-    last_search: String,
-    delete_focus_yes: bool,
-}
-
-#[derive(PartialEq, Clone)]
-enum Mode {
-    Normal,
-    Adding,
-    Searching,
-    Editing(usize),
-    ConfirmDelete(usize),
+    /// Current (live or committed) search query; also drives highlighting.
+    search: String,
+    /// True while the entry panel shows search results instead of one day.
+    search_active: bool,
+    delete_confirm_yes: bool,
+    /// Error message shown in the title bar until the next key press.
+    status: Option<String>,
+    /// Visible rows of each panel, measured during the last draw.
+    date_view_h: usize,
+    entry_view_h: usize,
 }
 
 impl App {
     fn new() -> Self {
-        let dates = store::list_dates().unwrap_or_default();
-        let entries = if let Some(&first) = dates.first() {
-            store::read_day(first).unwrap_or_default()
-        } else {
-            vec![]
-        };
-        App {
-            dates,
+        let mut app = App {
+            dates: store::list_dates().unwrap_or_default(),
             selected_date_idx: 0,
             date_scroll: 0,
-            entries,
+            entries: vec![],
             selected_entry_idx: 0,
             entry_scroll: 0,
             active_panel: 1,
             mode: Mode::Normal,
             input_buffer: String::new(),
-            last_search: String::new(),
-            delete_focus_yes: true,
-        }
+            search: String::new(),
+            search_active: false,
+            delete_confirm_yes: true,
+            status: None,
+            date_view_h: 1,
+            entry_view_h: 1,
+        };
+        app.load_day_entries();
+        app
     }
 
     fn selected_date(&self) -> Option<NaiveDate> {
@@ -75,30 +97,77 @@ impl App {
         self.entries.get(self.selected_entry_idx)
     }
 
-    fn load_entries(&mut self) {
+    /// Load the selected date's entries into the entry panel; leaves search.
+    fn load_day_entries(&mut self) {
         self.entries = self
             .selected_date()
             .and_then(|d| store::read_day(d).ok())
             .unwrap_or_default();
-        self.entry_scroll = 0;
         self.selected_entry_idx = 0;
+        self.entry_scroll = 0;
+        self.search_active = false;
     }
 
+    /// Reload the date list, keep the selection (clamped) and sane scrolling.
     fn refresh_dates(&mut self) {
         self.dates = store::list_dates().unwrap_or_default();
-        if self.selected_date_idx >= self.dates.len() {
-            self.selected_date_idx = self.dates.len().saturating_sub(1);
-        }
-        self.load_entries();
+        self.selected_date_idx = self
+            .selected_date_idx
+            .min(self.dates.len().saturating_sub(1));
+        self.ensure_date_visible();
+        self.load_day_entries();
     }
 
+    /// Jump to a date in the list and show its entries (after adding).
+    fn select_date(&mut self, date: NaiveDate) {
+        if let Some(i) = self.dates.iter().position(|d| *d == date) {
+            self.selected_date_idx = i;
+            self.ensure_date_visible();
+            // `refresh_dates` was called before us with the OLD selection,
+            // so the entry panel still needs reloading for the new date.
+            self.load_day_entries();
+        }
+    }
+
+    /// Keep the selected date inside the visible window of the date list.
+    fn ensure_date_visible(&mut self) {
+        let visible = self.date_view_h.max(1);
+        if self.selected_date_idx < self.date_scroll {
+            self.date_scroll = self.selected_date_idx;
+        }
+        if self.selected_date_idx >= self.date_scroll + visible {
+            self.date_scroll = self.selected_date_idx + 1 - visible;
+        }
+    }
+
+    /// Run a (live or committed) search; an empty query shows the placeholder.
+    fn run_search(&mut self, query: &str) {
+        self.search = query.to_string();
+        self.selected_entry_idx = 0;
+        self.entry_scroll = 0;
+        if query.is_empty() {
+            self.entries.clear();
+            self.search_active = false;
+            return;
+        }
+        match store::search(query) {
+            Ok(results) => {
+                self.entries = results;
+                self.search_active = true;
+            }
+            Err(e) => self.status = Some(e),
+        }
+    }
+
+    /// How many text lines each entry occupies in the entry panel.
     fn entries_line_counts(&self) -> Vec<usize> {
+        // Line-based: a long body line that wraps still counts as one.
         self.entries
             .iter()
             .map(|e| {
                 let mut n = 1; // date line
                 n += e.body.lines().count();
-                n += 1; // blank
+                n += 1; // blank separator
                 n
             })
             .collect()
@@ -139,25 +208,38 @@ fn run_loop(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
 
 // ── Event Handler ──────────────────────────────────────────────────────────
 
+/// Route one terminal event; returns true when the app should quit.
 fn handle_event(event: Event, app: &mut App) -> io::Result<bool> {
-    match event {
-        Event::Key(key) if key.kind == KeyEventKind::Press => match &app.mode.clone() {
-            Mode::Normal => handle_normal_key(key, app),
-            Mode::ConfirmDelete(_) => handle_confirm_delete(key, app),
-            Mode::Adding => handle_input_key(key, app, false),
-            Mode::Editing(_) => handle_input_key(key, app, true),
-            Mode::Searching => handle_search_key(key, app),
-        },
-        Event::Resize(_, _) => Ok(false),
-        _ => Ok(false),
+    if let Event::Key(key) = event {
+        if key.kind != KeyEventKind::Press {
+            return Ok(false);
+        }
+        // Ctrl+C quits from every mode — even while typing.
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return Ok(true);
+        }
+        app.status = None;
+        match app.mode.kind() {
+            ModeKind::Normal => handle_normal_key(key, app),
+            ModeKind::Searching => handle_search_key(key, app),
+            ModeKind::Input => handle_input_key(key, app),
+            ModeKind::ConfirmDelete => handle_confirm_delete(key, app),
+        }
+    } else {
+        Ok(false)
     }
 }
 
+/// Key bindings in normal (browse) mode.
 fn handle_normal_key(key: KeyEvent, app: &mut App) -> io::Result<bool> {
     match key.code {
         KeyCode::Char('q') => return Ok(true),
-        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return Ok(true),
-        KeyCode::Esc => {}
+        KeyCode::Esc => {
+            if app.search_active {
+                app.search.clear();
+                app.load_day_entries();
+            }
+        }
         KeyCode::Down => move_cursor(app, 1),
         KeyCode::Up => move_cursor(app, -1),
         KeyCode::Tab => app.active_panel = (app.active_panel + 1) % 2,
@@ -165,23 +247,23 @@ fn handle_normal_key(key: KeyEvent, app: &mut App) -> io::Result<bool> {
         KeyCode::Right => app.active_panel = 1,
         KeyCode::Char('a') => {
             app.mode = Mode::Adding;
-            app.input_buffer = String::new();
+            app.input_buffer.clear();
         }
         KeyCode::Char('e') => {
-            if let Some(idx) = app.selected_entry().map(|_| app.selected_entry_idx) {
-                app.mode = Mode::Editing(idx);
-                app.input_buffer = app.entries[idx].body.clone();
+            if let Some(entry) = app.selected_entry() {
+                app.input_buffer = entry.body.clone();
+                app.mode = Mode::Editing(app.selected_entry_idx);
             }
         }
         KeyCode::Char('d') => {
-            if let Some(idx) = app.selected_entry().map(|_| app.selected_entry_idx) {
-                app.mode = Mode::ConfirmDelete(idx);
-                app.delete_focus_yes = true;
+            if app.selected_entry().is_some() {
+                app.delete_confirm_yes = true;
+                app.mode = Mode::ConfirmDelete(app.selected_entry_idx);
             }
         }
         KeyCode::Char('s') | KeyCode::Char('/') => {
             app.mode = Mode::Searching;
-            app.input_buffer = String::new();
+            app.input_buffer.clear();
             app.entries.clear();
         }
         _ => {}
@@ -189,124 +271,116 @@ fn handle_normal_key(key: KeyEvent, app: &mut App) -> io::Result<bool> {
     Ok(false)
 }
 
+/// Move the selection up/down within the active panel.
 fn move_cursor(app: &mut App, delta: i32) {
     if app.active_panel == 0 {
-        // Date panel
         let new = app.selected_date_idx as i32 + delta;
         if new >= 0 && (new as usize) < app.dates.len() {
             app.selected_date_idx = new as usize;
-            app.load_entries();
-            // Auto-scroll date list to keep selection visible
-            if app.selected_date_idx < app.date_scroll {
-                app.date_scroll = app.selected_date_idx;
-            }
-            if app.selected_date_idx >= app.date_scroll + DATE_VISIBLE_ROWS {
-                app.date_scroll = app.selected_date_idx.saturating_sub(DATE_VISIBLE_ROWS - 1);
-            }
+            app.ensure_date_visible();
+            app.load_day_entries();
         }
     } else {
-        // Entry panel
         if app.entries.is_empty() {
             return;
         }
         let new = app.selected_entry_idx as i32 + delta;
         if new >= 0 && (new as usize) < app.entries.len() {
             app.selected_entry_idx = new as usize;
-            // Auto-scroll entry view
-            if let Some((start, end)) = app.selected_entry_line_range() {
-                if end > app.entry_scroll + ENTRY_VISIBLE_ROWS {
-                    app.entry_scroll = end.saturating_sub(ENTRY_VISIBLE_ROWS);
-                }
-                if start < app.entry_scroll {
-                    app.entry_scroll = start;
-                }
-            }
+            ensure_entry_visible(app);
         }
     }
 }
 
+/// Keep the selected entry inside the visible window of the entry panel.
+fn ensure_entry_visible(app: &mut App) {
+    if let Some((start, end)) = app.selected_entry_line_range() {
+        let visible = app.entry_view_h.max(1);
+        if end > app.entry_scroll + visible {
+            app.entry_scroll = end.saturating_sub(visible);
+        }
+        if start < app.entry_scroll {
+            app.entry_scroll = start;
+        }
+    }
+}
+
+/// Keys of the Yes/No delete confirmation.
 fn handle_confirm_delete(key: KeyEvent, app: &mut App) -> io::Result<bool> {
     let idx = match app.mode {
         Mode::ConfirmDelete(i) => i,
         _ => return Ok(false),
     };
-    match key.code {
+    let confirmed = match key.code {
+        KeyCode::Char('y') => true,
+        KeyCode::Char('n') | KeyCode::Esc => false,
+        KeyCode::Enter => app.delete_confirm_yes,
         KeyCode::Left | KeyCode::Right => {
-            app.delete_focus_yes = !app.delete_focus_yes;
+            app.delete_confirm_yes = !app.delete_confirm_yes;
+            return Ok(false);
         }
-        KeyCode::Char('y') => {
-            app.mode = Mode::Normal;
-            delete_single_entry(app, idx);
-        }
-        KeyCode::Char('n') | KeyCode::Esc => {
-            app.mode = Mode::Normal;
-        }
-        KeyCode::Enter => {
-            app.mode = Mode::Normal;
-            if app.delete_focus_yes {
-                delete_single_entry(app, idx);
-            }
-        }
-        _ => {}
+        _ => return Ok(false),
+    };
+    app.mode = Mode::Normal;
+    if confirmed {
+        delete_entry(app, idx);
     }
     Ok(false)
 }
 
-fn delete_single_entry(app: &mut App, idx: usize) {
-    if let Some(date) = app.selected_date() {
-        app.entries.remove(idx);
-        if app.entries.is_empty() {
-            let p = store::day_file_path(date);
-            let _ = std::fs::remove_file(&p);
-        } else {
-            rewrite_day(date, &app.entries);
+/// Delete through the store, which rewrites the entry's own day file — even
+/// when the entry comes from search results spanning multiple days.
+fn delete_entry(app: &mut App, idx: usize) {
+    let Some(entry) = app.entries.get(idx).cloned() else {
+        return;
+    };
+    match store::delete_entry(&entry) {
+        Ok(()) => {
+            app.entries.remove(idx);
+            if !app.search_active {
+                // may drop the date entirely if the day is now empty
+                app.refresh_dates();
+            }
+            app.selected_entry_idx = idx.min(app.entries.len().saturating_sub(1));
+            ensure_entry_visible(app);
         }
-        app.refresh_dates();
+        Err(e) => app.status = Some(e),
     }
 }
 
-fn handle_input_key(key: KeyEvent, app: &mut App, is_edit: bool) -> io::Result<bool> {
+/// Keys of the add/edit input popup: Enter inserts a newline, double Enter saves.
+fn handle_input_key(key: KeyEvent, app: &mut App) -> io::Result<bool> {
     match key.code {
         KeyCode::Esc => {
             app.mode = Mode::Normal;
             app.input_buffer.clear();
         }
         KeyCode::Enter => {
-            let last_line_empty = app.input_buffer.ends_with('\n') || app.input_buffer.is_empty();
-            if last_line_empty {
-                let body = app.input_buffer.trim().to_string();
-                app.mode = Mode::Normal;
-                app.input_buffer.clear();
-                if body.is_empty() {
-                    return Ok(false);
-                }
-                if is_edit {
-                    let idx = match app.mode {
-                        Mode::Editing(i) => i,
-                        _ => 0,
-                    };
-                    if let Some(date) = app.selected_date() {
-                        if idx < app.entries.len() {
-                            app.entries[idx].body = body;
-                            rewrite_day(date, &app.entries);
-                            app.refresh_dates();
-                            app.selected_entry_idx = idx.min(app.entries.len().saturating_sub(1));
-                        }
-                    }
-                } else {
-                    let entry = Entry::new(body);
-                    if store::append_entry(&entry).is_ok() {
-                        app.refresh_dates();
-                    }
-                }
-            } else {
+            // First Enter inserts a newline; Enter on an empty line saves.
+            let finishes = app.input_buffer.is_empty() || app.input_buffer.ends_with('\n');
+            if !finishes {
                 app.input_buffer.push('\n');
+                return Ok(false);
+            }
+            let body = app.input_buffer.trim().to_string();
+            // Extract the mode (and edit index) before resetting it.
+            let mode = std::mem::replace(&mut app.mode, Mode::Normal);
+            app.input_buffer.clear();
+            if body.is_empty() {
+                return Ok(false);
+            }
+            match mode {
+                Mode::Editing(idx) => save_edit(app, idx, body),
+                Mode::Adding => save_add(app, body),
+                _ => {}
             }
         }
         KeyCode::Backspace => {
             app.input_buffer.pop();
         }
-        KeyCode::Char(c) => {
+        KeyCode::Char(c)
+            if key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT =>
+        {
             app.input_buffer.push(c);
         }
         _ => {}
@@ -314,69 +388,76 @@ fn handle_input_key(key: KeyEvent, app: &mut App, is_edit: bool) -> io::Result<b
     Ok(false)
 }
 
+/// Update through the store: rewrites the entry's own day file, so this is
+/// safe even when editing an entry found via search.
+fn save_edit(app: &mut App, idx: usize, body: String) {
+    let Some(orig) = app.entries.get(idx).cloned() else {
+        app.status = Some("Entry no longer exists".into());
+        return;
+    };
+    match store::update_entry(&orig, &body) {
+        Ok(()) => {
+            app.entries[idx].body = body;
+            if app.search_active {
+                // The edited entry may no longer match the query.
+                let q = app.search.clone();
+                app.run_search(&q);
+                app.selected_entry_idx = idx.min(app.entries.len().saturating_sub(1));
+            }
+            ensure_entry_visible(app);
+        }
+        Err(e) => app.status = Some(e),
+    }
+}
+
+/// Append a new entry and jump to its day.
+fn save_add(app: &mut App, body: String) {
+    let entry = Entry::new(body);
+    match store::append_entry(&entry) {
+        Ok(_) => {
+            // Show the day that just got the new entry.
+            app.search_active = false;
+            app.refresh_dates();
+            app.select_date(entry.date.date_naive());
+        }
+        Err(e) => app.status = Some(e),
+    }
+}
+
+/// Keys of the live search bar; results update on every keystroke.
 fn handle_search_key(key: KeyEvent, app: &mut App) -> io::Result<bool> {
     match key.code {
         KeyCode::Esc => {
             app.mode = Mode::Normal;
             app.input_buffer.clear();
-            app.last_search.clear();
-            app.load_entries();
-            app.entry_scroll = 0;
+            app.search.clear();
+            app.load_day_entries();
         }
         KeyCode::Enter => {
             app.mode = Mode::Normal;
-            let q = std::mem::take(&mut app.input_buffer);
-            app.last_search = q.clone();
-            if !q.is_empty() {
-                if let Ok(results) = store::search(&q) {
-                    app.entries = results;
-                    app.selected_entry_idx = 0;
-                    app.entry_scroll = 0;
-                }
+            let query = std::mem::take(&mut app.input_buffer);
+            if query.is_empty() {
+                app.load_day_entries();
             } else {
-                app.load_entries();
-            }
-        }
-        KeyCode::Char(c) => {
-            app.input_buffer.push(c);
-            app.last_search = app.input_buffer.clone();
-            let q: String = app.input_buffer.clone();
-            if !q.is_empty() {
-                if let Ok(results) = store::search(&q) {
-                    app.entries = results;
-                    app.selected_entry_idx = 0;
-                    app.entry_scroll = 0;
-                }
+                // Results are already live; committing just leaves input mode.
+                app.run_search(&query);
             }
         }
         KeyCode::Backspace => {
             app.input_buffer.pop();
-            app.last_search = app.input_buffer.clone();
-            if app.input_buffer.is_empty() {
-                app.load_entries();
-                app.entry_scroll = 0;
-            } else if !app.input_buffer.is_empty() {
-                if let Ok(results) = store::search(&app.input_buffer) {
-                    app.entries = results;
-                    app.selected_entry_idx = 0;
-                    app.entry_scroll = 0;
-                }
-            }
+            let q = app.input_buffer.clone();
+            app.run_search(&q);
+        }
+        KeyCode::Char(c)
+            if key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT =>
+        {
+            app.input_buffer.push(c);
+            let q = app.input_buffer.clone();
+            app.run_search(&q);
         }
         _ => {}
     }
     Ok(false)
-}
-
-// ── File helpers ───────────────────────────────────────────────────────────
-
-fn rewrite_day(date: NaiveDate, entries: &[Entry]) {
-    let p = store::day_file_path(date);
-    let mut content = String::new();
-    for entry in entries {
-        content.push_str(&entry.to_markdown());
-    }
-    let _ = std::fs::write(&p, content);
 }
 
 // ── Popup helpers ──────────────────────────────────────────────────────────
@@ -397,7 +478,8 @@ fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
 
 // ── Render ─────────────────────────────────────────────────────────────────
 
-fn draw(frame: &mut Frame, app: &App) {
+/// Draw one frame; also records the panel heights used for scrolling.
+fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
 
     // ── Main layout ──
@@ -421,11 +503,14 @@ fn draw(frame: &mut Frame, app: &App) {
         Span::styled(today, Style::new().cyan()),
         mode_str,
     ];
-    // Show search query in title bar
-    if matches!(app.mode, Mode::Searching) && !app.input_buffer.is_empty() {
-        title_spans.push(Span::raw(" \""));
-        title_spans.push(Span::styled(&app.input_buffer, Style::new().yellow()));
-        title_spans.push(Span::raw("\""));
+    if app.search_active && !app.search.is_empty() {
+        title_spans.push(Span::styled(
+            format!(" \"{}\"", app.search),
+            Style::new().magenta(),
+        ));
+    }
+    if let Some(msg) = &app.status {
+        title_spans.push(Span::styled(format!(" ⚠ {msg}"), Style::new().red().bold()));
     }
     let title_left = Line::from(title_spans);
     let hints_right = Line::from(vec![
@@ -447,16 +532,17 @@ fn draw(frame: &mut Frame, app: &App) {
     } else {
         Block::bordered().title(" Dates ")
     };
-    // Compute visible date range based on scroll offset
+    // Measure the real interior so scrolling works for any terminal size.
     let date_inner = date_block.inner(date_area);
-    let visible_dates = date_inner.height.saturating_sub(2) as usize; // minus borders
-    let end_idx = (app.date_scroll + visible_dates).min(app.dates.len());
-    let visible_slice = &app.dates[app.date_scroll..end_idx];
+    app.date_view_h = date_inner.height as usize;
+    let start = app.date_scroll.min(app.dates.len());
+    let end = (app.date_scroll + app.date_view_h).min(app.dates.len());
+    let visible_slice = &app.dates[start..end];
     let date_items: Vec<ListItem> = visible_slice
         .iter()
         .enumerate()
         .map(|(i, d)| {
-            let global_idx = app.date_scroll + i;
+            let global_idx = start + i;
             let text = format!("  {}", d.format("%Y-%m-%d"));
             if global_idx == app.selected_date_idx {
                 ListItem::from(text).style(Style::new().bg(Color::Rgb(40, 40, 50)))
@@ -475,6 +561,8 @@ fn draw(frame: &mut Frame, app: &App) {
     } else {
         Block::bordered().title(format!(" Entries ({}) ", app.entries.len()))
     };
+    let entry_inner = entry_block.inner(entry_area);
+    app.entry_view_h = entry_inner.height as usize;
     let entry_text = build_entry_text(app);
     let entry_paragraph = Paragraph::new(entry_text)
         .block(entry_block)
@@ -522,7 +610,7 @@ fn render_input_popup(frame: &mut Frame, area: Rect, app: &App, title: &str) {
 
     // Show input buffer
     let text = if app.input_buffer.is_empty() {
-        Text::from(Line::from("Start typing…").dim())
+        Text::from(Line::from("Start typing…".dim()))
     } else {
         let lines: Vec<Line> = app
             .input_buffer
@@ -534,7 +622,6 @@ fn render_input_popup(frame: &mut Frame, area: Rect, app: &App, title: &str) {
     let scroll = n_lines.saturating_sub(text_rect.height as usize) as u16;
     frame.render_widget(Paragraph::new(text).scroll((scroll, 0)), text_rect);
 
-    // Hints (centered in the padded bottom area)
     frame.render_widget(
         Paragraph::new(" Enter:newline  Enter+Enter:save  Esc:cancel ")
             .dim()
@@ -573,27 +660,33 @@ fn render_delete_popup(frame: &mut Frame, area: Rect, app: &App, idx: usize) {
     ])
     .split(padded[2])[1];
 
-    let entry = &app.entries[idx];
+    let Some(entry) = app.entries.get(idx) else {
+        return;
+    };
+    let truncated = entry.body.chars().count() > 100;
     let preview: String = entry.body.chars().take(100).collect();
-    let display_body = if preview.len() >= 100 {
-        format!("{}…", preview)
+    let display_body = if truncated {
+        format!("{preview}…")
     } else {
         preview
     };
 
     let mut text_lines: Vec<Line> = vec![
-        Line::from(vec![entry.date.format("%Y-%m-%d %H:%M").to_string().bold()]),
+        Line::from(vec![Span::styled(
+            entry.date.format("%Y-%m-%d %H:%M").to_string(),
+            Style::new().bold(),
+        )]),
         Line::from(""),
         Line::from(display_body).italic().dim(),
         Line::from(""),
     ];
 
-    let yes_style = if app.delete_focus_yes {
+    let yes_style = if app.delete_confirm_yes {
         Style::new().white().on_red()
     } else {
         Style::new().white().dim()
     };
-    let no_style = if !app.delete_focus_yes {
+    let no_style = if !app.delete_confirm_yes {
         Style::new().white().on_red()
     } else {
         Style::new().white().dim()
@@ -617,53 +710,65 @@ fn render_delete_popup(frame: &mut Frame, area: Rect, app: &App, idx: usize) {
     );
 }
 
-/// Highlight occurrences of `query_lower` in `text`.
-/// The caller pre-computes `text_lower` once per entry body to avoid repeated
-/// `to_lowercase()` allocations on every line.
-fn highlight_line(
-    text: &str,
-    text_lower: &str,
-    base_style: Style,
-    query_lower: &str,
-) -> Line<'static> {
+/// Build the case-insensitive highlight spans for one line.
+///
+/// For each character we remember which byte range of the *original* text it
+/// lowered to, so highlighting stays correct even when lowercasing changes
+/// the byte length (e.g. `İ` → `i̇`) — and can never slice mid-character.
+fn highlight_line(text: &str, query_lower: &str, base_style: Style) -> Line<'static> {
+    if query_lower.is_empty() {
+        return Line::styled(text.to_owned(), base_style);
+    }
+
+    let mut lower = String::with_capacity(text.len());
+    let mut orig_range: Vec<(usize, usize)> = Vec::with_capacity(text.len());
+    for (i, ch) in text.char_indices() {
+        let before = lower.len();
+        lower.extend(ch.to_lowercase());
+        for _ in before..lower.len() {
+            orig_range.push((i, i + ch.len_utf8()));
+        }
+    }
+
+    let match_style = base_style.fg(Color::Yellow).add_modifier(Modifier::BOLD);
+
     let mut spans: Vec<Span> = Vec::new();
     let mut last = 0;
-    let match_style = base_style
-        .fg(Color::Yellow)
-        .add_modifier(ratatui::style::Modifier::BOLD);
-
-    for (idx, _) in text_lower.match_indices(query_lower) {
-        if idx > last {
-            spans.push(Span::styled(text[last..idx].to_string(), base_style));
+    for (idx, _) in lower.match_indices(query_lower) {
+        let (start, _) = orig_range[idx];
+        let (_, end) = orig_range[idx + query_lower.len() - 1];
+        if start > last {
+            spans.push(Span::styled(text[last..start].to_owned(), base_style));
         }
-        spans.push(Span::styled(
-            text[idx..idx + query_lower.len()].to_string(),
-            match_style,
-        ));
-        last = idx + query_lower.len();
+        spans.push(Span::styled(text[start..end].to_owned(), match_style));
+        last = end;
     }
     if last < text.len() {
-        spans.push(Span::styled(text[last..].to_string(), base_style));
+        spans.push(Span::styled(text[last..].to_owned(), base_style));
     }
     Line::from(spans)
 }
 
+/// Collect all entries into stylable text for the entry panel.
 fn build_entry_text(app: &App) -> Text<'static> {
-    let highlight = if !app.last_search.is_empty() {
-        Some(app.last_search.to_lowercase())
-    } else {
-        None
-    };
+    let highlight = (!app.search.is_empty()).then(|| app.search.to_lowercase());
 
     if app.entries.is_empty() {
         if matches!(app.mode, Mode::Searching) {
-            Text::from(vec![Line::from(""), Line::from("  Type to search…").dim()])
+            Text::from(vec![Line::from(""), Line::from("  Type to search…".dim())])
+        } else if app.search_active {
+            Text::from(vec![
+                Line::from(""),
+                Line::from(format!("  No matches for \"{}\".", app.search).dim()),
+                Line::from(""),
+                Line::from("  Press Esc to leave search.".dim()),
+            ])
         } else {
             Text::from(vec![
                 Line::from(""),
-                Line::from("  No entries for this date.").dim(),
+                Line::from("  No entries for this date.".dim()),
                 Line::from(""),
-                Line::from("  Press 'a' to add one.").dim(),
+                Line::from("  Press 'a' to add one.".dim()),
             ])
         }
     } else {
@@ -672,8 +777,11 @@ fn build_entry_text(app: &App) -> Text<'static> {
         let mut lines: Vec<Line> = vec![];
 
         for (ei, entry) in app.entries.iter().enumerate() {
-            let is_selected = ei == app.selected_entry_idx;
-            let style = if is_selected { selected } else { normal };
+            let style = if ei == app.selected_entry_idx {
+                selected
+            } else {
+                normal
+            };
 
             lines.push(Line::styled(
                 format!(
@@ -685,21 +793,10 @@ fn build_entry_text(app: &App) -> Text<'static> {
                 style,
             ));
 
-            if let Some(ref q) = highlight {
-                // Pre-compute lowercased body once per entry, then highlight
-                // each line using the shared lowercase buffer for O(1) allocs.
-                let body_lower = entry.body.to_lowercase();
-                let mut byte_offset = 0usize;
+            if let Some(q) = &highlight {
                 for body_line in entry.body.lines() {
-                    let line_len = body_line.len();
-                    let lower_slice = &body_lower[byte_offset..byte_offset + line_len];
-                    lines.push(highlight_line(
-                        &format!("   {}", body_line),
-                        &format!("   {}", lower_slice),
-                        style,
-                        q,
-                    ));
-                    byte_offset += line_len + 1; // +1 for the newline char
+                    let text = format!("   {}", body_line);
+                    lines.push(highlight_line(&text, q, style));
                 }
             } else {
                 for body_line in entry.body.lines() {
@@ -709,5 +806,57 @@ fn build_entry_text(app: &App) -> Text<'static> {
             lines.push(Line::styled("", style));
         }
         Text::from(lines)
+    }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Collect the text of all spans that carry the highlight style.
+    fn highlighted(line: &Line) -> String {
+        line.spans
+            .iter()
+            .filter(|s| s.style.fg == Some(Color::Yellow))
+            .map(|s| s.content.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn test_highlight_ascii() {
+        let line = highlight_line("   Learned Rust today", "rust", Style::new());
+        assert_eq!(highlighted(&line), "Rust");
+        // The full line is preserved across all spans.
+        let joined: String = line.spans.iter().map(|s| s.content.to_string()).collect();
+        assert_eq!(joined, "   Learned Rust today");
+    }
+
+    #[test]
+    fn test_highlight_umlaute() {
+        let line = highlight_line(
+            "   Café besucht",
+            "CAFÉ".to_lowercase().as_str(),
+            Style::new(),
+        );
+        assert_eq!(highlighted(&line), "Café");
+    }
+
+    #[test]
+    fn test_highlight_multibyte_case_change_no_panic() {
+        // `İ` (2 bytes) lowercases to `i̇` (3 bytes); must not panic or cut
+        // characters in half.
+        let line = highlight_line("İstanbul", "i̇", Style::new());
+        let joined: String = line.spans.iter().map(|s| s.content.to_string()).collect();
+        assert_eq!(joined, "İstanbul");
+        assert_eq!(highlighted(&line), "İ");
+    }
+
+    #[test]
+    fn test_highlight_no_query_is_plain() {
+        let line = highlight_line("Hello", "", Style::new());
+        assert!(highlighted(&line).is_empty());
+        assert_eq!(line.spans[0].content, "Hello");
     }
 }
