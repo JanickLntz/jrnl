@@ -9,6 +9,8 @@ repository = "https://github.com/JanickLntz/jrnl"
 license = "MIT"
 keywords = ["cli", "journal", "terminal", "diary"]
 categories = ["command-line-utilities"]
+# Keep CI config out of the crates.io tarball.
+exclude = [".github"]
 
 [dependencies]
 chrono = "0.4"

@@ -1,0 +1,24 @@
+name: Publish to crates.io
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  publish:
+    name: Publish to crates.io
+    runs-on: ubuntu-latest
+    steps:
+      - name: 1. Download source code
+        uses: actions/checkout@v4
+
+      - name: 2. Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 3. Cache build
+        uses: Swatinem/rust-cache@v2
+
+      - name: 4. Publish
+        run: cargo publish --token "${{ secrets.CARGO_REGISTRY_TOKEN }}"
