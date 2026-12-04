@@ -14,7 +14,7 @@ categories = ["command-line-utilities"]
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.29.0"
-directories = "5"
+directories = "6"
 ratatui = "0.30.2"
 serde = { version = "1", features = ["derive"] }
 serde_yaml_ng = "0.10"
