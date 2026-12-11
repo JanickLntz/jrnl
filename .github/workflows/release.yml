@@ -64,18 +64,38 @@ jobs:
     needs: build
 
     steps:
-      - name: 1. Download all artifacts
+      - name: 1. Checkout source (for CHANGELOG.md)
+        uses: actions/checkout@v7
+
+      - name: 2. Download all artifacts
         uses: actions/download-artifact@v8
         with:
           path: binaries
           merge-multiple: true
 
-      - name: 2. Generate SHA-256 checksums
+      - name: 3. Generate SHA-256 checksums
         working-directory: binaries
         run: sha256sum * > checksums-sha256.txt
 
-      - name: 3. Create release
+      - name: 4. Extract release notes from CHANGELOG.md
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          VERSION="${TAG#v}"   # v0.1.2 -> 0.1.2
+          awk -v ver="$VERSION" '
+            index($0, "## [" ver "]") == 1 { found=1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > RELEASE_BODY.md
+          if [ ! -s RELEASE_BODY.md ]; then
+            echo "::error::No section '## [${VERSION}]' found in CHANGELOG.md"
+            exit 1
+          fi
+          echo "Extracted ${VERSION} release notes ($(wc -l < RELEASE_BODY.md) lines)"
+
+      - name: 5. Create release
         uses: softprops/action-gh-release@v3
         with:
+          body_path: RELEASE_BODY.md
           files: |
             binaries/*
